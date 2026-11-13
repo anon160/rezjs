@@ -63,6 +63,16 @@ export function createDynamicSchema(fieldSpecs: Record<string, string>): z.ZodOb
   return z.object(shape);
 }
 
+export function isZodSchema(obj: any): obj is z.ZodTypeAny {
+  return (
+    obj instanceof z.ZodType ||
+    (obj !== null &&
+      typeof obj === "object" &&
+      typeof (obj as any).safeParse === "function" &&
+      "_def" in obj)
+  );
+}
+
 /**
  * Validates a raw payload against a Zod schema or field specification dictionary.
  */
@@ -72,10 +82,10 @@ export function validatePayload<T = any>(
 ): { isValid: boolean; error?: string; data?: T } {
   let schema: z.ZodTypeAny;
 
-  if (schemaOrSpecs instanceof z.ZodType) {
+  if (isZodSchema(schemaOrSpecs)) {
     schema = schemaOrSpecs;
   } else {
-    schema = createDynamicSchema(schemaOrSpecs);
+    schema = createDynamicSchema(schemaOrSpecs as Record<string, string>);
   }
 
   const result = schema.safeParse(rawPayload);
@@ -86,7 +96,7 @@ export function validatePayload<T = any>(
     };
   } else {
     const formattedError = result.error.issues
-      .map((issue) => `${issue.path.join(".") || "root"}: ${issue.message}`)
+      .map((issue: any) => `${issue.path.join(".") || "root"}: ${issue.message}`)
       .join("; ");
     return {
       isValid: false,
@@ -124,12 +134,12 @@ export function inferSchemaFromSample(samplePayload: Record<string, any>): Recor
  * Extracts a field specification mapping (field -> type) from either a Zod schema or raw specs.
  */
 export function extractFieldSpecs(schemaOrSpecs: z.ZodTypeAny | Record<string, string>): Record<string, string> {
-  if (!(schemaOrSpecs instanceof z.ZodType)) {
+  if (!isZodSchema(schemaOrSpecs)) {
     return schemaOrSpecs;
   }
 
-  if (schemaOrSpecs instanceof z.ZodObject) {
-    const shape = schemaOrSpecs.shape;
+  const shape = (schemaOrSpecs as any).shape || (schemaOrSpecs as any)._def?.shape?.();
+  if (shape && typeof shape === "object") {
     const specs: Record<string, string> = {};
     for (const [key, fieldDef] of Object.entries(shape)) {
       let def = (fieldDef as any)?._def;
