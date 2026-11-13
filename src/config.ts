@@ -21,9 +21,18 @@ export interface GitConfig {
    */
   autoPush?: boolean;
   /**
-   * Automatically open Pull Request via Octokit if GITHUB_TOKEN & GITHUB_REPOSITORY are set (default: true).
+   * Automatically open Pull Request via GitHub REST API if GITHUB_TOKEN & GITHUB_REPOSITORY are set (default: true).
    */
   createPullRequest?: boolean;
+  /**
+   * GitHub Access Token for remote GitOps PR creation.
+   */
+  token?: string;
+  /**
+   * GitHub repository slug in "owner/repo" format.
+   */
+  repo?: string;
+  repository?: string;
 }
 
 export interface ModelConfig {
@@ -96,30 +105,34 @@ const CONFIG_CANDIDATES = [
 
 /**
  * Discovers and loads configuration from disk or returns defaults.
+ * Edge-safe: returns default configuration if filesystem is unavailable.
  */
 export async function loadConfig(
   explicitConfig?: RezConfig,
-  cwd: string = process.cwd()
+  cwd?: string
 ): Promise<RezConfig> {
-  const root = path.resolve(cwd);
   let diskConfig: RezConfig = {};
+  const hasFs = typeof fs !== "undefined" && typeof fs.existsSync === "function";
+  const root = cwd ? path.resolve(cwd) : (typeof process !== "undefined" && process.cwd ? process.cwd() : "/");
 
-  for (const filename of CONFIG_CANDIDATES) {
-    const fullPath = path.join(root, filename);
-    if (fs.existsSync(fullPath)) {
-      try {
-        if (filename.endsWith(".json")) {
-          const raw = fs.readFileSync(fullPath, "utf-8");
-          diskConfig = JSON.parse(raw);
-          break;
-        } else {
-          const fileUrl = pathToFileURL(fullPath).href;
-          const imported = await import(fileUrl);
-          diskConfig = imported.default || imported;
-          break;
+  if (hasFs) {
+    for (const filename of CONFIG_CANDIDATES) {
+      const fullPath = path.join(root, filename);
+      if (fs.existsSync(fullPath)) {
+        try {
+          if (filename.endsWith(".json")) {
+            const raw = fs.readFileSync(fullPath, "utf-8");
+            diskConfig = JSON.parse(raw);
+            break;
+          } else {
+            const fileUrl = pathToFileURL(fullPath).href;
+            const imported = await import(fileUrl);
+            diskConfig = imported.default || imported;
+            break;
+          }
+        } catch (err: any) {
+          console.warn(`[rez] Warning: failed to load config from ${filename}: ${err?.message || err}`);
         }
-      } catch (err: any) {
-        console.warn(`[rez] Warning: failed to load config from ${filename}: ${err?.message || err}`);
       }
     }
   }
@@ -129,7 +142,11 @@ export async function loadConfig(
     baseBranch: "main",
     patchDir: "patches",
     repoDir: root,
-    autoPush: Boolean(process.env.GITHUB_TOKEN && process.env.GITHUB_REPOSITORY),
+    autoPush: Boolean(
+      (typeof process !== "undefined" && process.env?.GITHUB_TOKEN && process.env?.GITHUB_REPOSITORY) ||
+      explicitConfig?.git?.token ||
+      diskConfig.git?.token
+    ),
     createPullRequest: true,
   };
 
@@ -142,9 +159,9 @@ export async function loadConfig(
   let mergedModel: ModelConfig | string | undefined =
     explicitConfig?.model ??
     diskConfig.model ??
-    process.env.REZ_MODEL ??
-    process.env.AUTODATAOPS_MODEL ??
-    process.env.RESILIENT_LLM_MODEL;
+    (typeof process !== "undefined"
+      ? process.env?.REZ_MODEL ?? process.env?.AUTODATAOPS_MODEL ?? process.env?.RESILIENT_LLM_MODEL
+      : undefined);
 
   const mergedContracts: Record<string, ContractDefinition> = {
     ...(diskConfig.contracts || {}),

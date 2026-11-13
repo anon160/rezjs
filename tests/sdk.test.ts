@@ -194,4 +194,40 @@ describe("Rez (rezjs) SDK with Mandatory Git & User Contracts", () => {
     expect(resilient).toBeDefined();
     expect(Rez).toBe(AutoDataOps);
   });
+
+  it("should pass Git ledger check when remote GitOps credentials are provided, even in non-git directory", async () => {
+    const nonGitDir = fs.mkdtempSync(path.join(os.tmpdir(), "non-git-edge-"));
+    try {
+      const ops = new Rez({
+        repoDir: nonGitDir,
+        gitToken: "ghp_mock_token_edge",
+        gitRepository: "enterprise/edge-service",
+      });
+      await expect(ops.ensureGitRepository()).resolves.toBeUndefined();
+      expect(await ops.hasGitLedger()).toBe(true);
+    } finally {
+      fs.rmSync(nonGitDir, { recursive: true, force: true });
+    }
+  });
+
+  it("should allow direct patch registration via rez.registerPatch for serverless edge workers", async () => {
+    const contract = z.object({
+      container_id: z.string(),
+      status: z.string(),
+    });
+    const ops = new Rez({ contract });
+    ops.registerPatch(
+      "edge_vendor",
+      "function transform(raw) { return { container_id: raw.id, status: 'PROCESSED' }; }"
+    );
+
+    const res = await ops.ingest({
+      source: "edge_vendor",
+      payload: { id: "CONT-7788" },
+    });
+
+    expect(res.isSuccess()).toBe(true);
+    expect(res.data?.container_id).toBe("CONT-7788");
+    expect(res.data?.status).toBe("PROCESSED");
+  });
 });

@@ -18,32 +18,33 @@
 flowchart TD
     A["Incoming Vendor Payload (Webhook / API Feed)"] --> B{"Matches Zod Contract?"}
     B -- "Yes (Clean)" --> C["Deliver Clean Data (200 OK)"]
-    B -- "No (Schema Drift)" --> D{"Active Patch in 'patches/'?"}
+    B -- "No (Schema Drift)" --> D{"Active Patch in Catalog?"}
     D -- "Approved Patch Exists" --> E["Execute Patch in QuickJS WASM (<1ms)"]
     E --> F["Deliver Normalized Data"]
     D -- "New Drift / Unseen" --> G["AI Synthesizes TypeScript Transform"]
     G --> H["Verify in WebAssembly QuickJS Sandbox"]
     H -- "Fails Sandbox" --> I["Quarantine to DLQ (HEALING_FAILED)"]
-    H -- "Passes Sandbox" --> J["simple-git: Create Branch & Conventional Commit"]
-    J --> K["Octokit: Open GitHub Pull Request"]
+    H -- "Passes Sandbox" --> J["Universal GitOps: Branch & Commit (GitHub REST API / Git)"]
+    J --> K["Open GitHub Pull Request for Review"]
     K --> L["Quarantine Payload (PENDING_GIT_REVIEW)"]
 ```
 
-1. **Fast-Path**: If a pre-approved patch exists in `patches/`, it runs in **< 1ms** inside a WebAssembly QuickJS isolate.
+1. **Fast-Path**: If a pre-approved patch exists in the catalog, it runs in **< 1ms** inside a WebAssembly QuickJS isolate.
 2. **Contract Enforcement**: Incoming JSON is validated against your user-defined Zod schema contracts.
 3. **AI Drift Interception**: When a vendor renames a field, changes date formats, or alters types, the multi-provider AI engine generates a `transform(raw)` mapping.
 4. **WASM Sandboxing**: The generated patch is executed in an in-process WebAssembly isolate (QuickJS). It has **zero** filesystem access, **zero** network access, strict 8MB memory quotas, and CPU deadline timers.
-5. **GitOps Review**: The patch is saved to `patches/` and committed to an isolated review branch (`rez-patch/...`) via `simple-git`. A GitHub Pull Request is automatically opened.
-6. **Payload Quarantine**: The drifted payload is safely quarantined (`status: "PENDING_GIT_REVIEW"`) with PR metadata attached for your Dead Letter Queue (DLQ). Once an engineer clicks **Merge** on GitHub, the patch becomes active for all future payloads.
+5. **Universal GitOps Review**: The patch is committed to an isolated review branch (`rez-patch/...`) and an audited GitHub Pull Request is opened via standard HTTPS fetch (GitHub REST API) with fallback to local Git. Works identically in Cloudflare Workers and local Node.js.
+6. **Payload Quarantine**: The drifted payload is safely quarantined (`status: "PENDING_GIT_REVIEW"`) with PR metadata attached for your Dead Letter Queue (DLQ). Once an engineer clicks **Merge** on GitHub, CI/CD deploys the patch and it becomes active for all future payloads.
 
 ---
 
 ## 🚀 Key Features
 
-* **🔌 Embeddable TypeScript Library**: Zero standalone servers, zero microservices. Drops directly into Express, Fastify, Next.js Route Handlers, Hono, AWS Lambda, or Kafka/SQS worker consumers.
-* **🔒 WebAssembly QuickJS Sandboxing**: Executes AI-generated code securely in-process with mathematical runtime isolation. No Docker daemon required.
-* **🐙 Mandatory GitOps Review**: Every fix is an audited, signed Conventional Commit (`fix(pipeline): adapt vendor_feed to schema drift`). Git is the patch ledger.
+* **🌐 Single Unified Architecture**: One codebase that runs identically in Node.js, Bun, Cloudflare Workers, Vercel Edge, and AWS Lambda with zero code duplication.
+* **🐙 Universal GitOps Review**: Creates review branches, commits patch files, and opens GitHub Pull Requests directly over HTTPS (GitHub REST API) with zero reliance on `child_process` or local git CLI, plus offline local Git fallback.
+* **🔒 WebAssembly QuickJS Sandboxing**: Executes AI-generated code securely in-process with mathematical runtime isolation (<1ms). No Docker daemon required.
 * **🧠 Multi-Provider AI Registry**: Connect to Google, OpenAI, Anthropic, OpenRouter, DeepSeek, Groq, or local Ollama instances through a single unified API.
+* **⚡ Hot-Patch Fast Path**: Pre-approved patches execute from memory in <0.1ms with zero filesystem or database roundtrips.
 * **⚙️ Type-Safe `defineConfig`**: Modern configuration discovery (`rez.config.ts`) with full TypeScript autocomplete.
 
 ---
@@ -139,6 +140,46 @@ app.post("/webhooks/carrier-feed", async (req, res) => {
   await db.shipments.insert(result.data);
   return res.status(200).json({ status: "success", data: result.data });
 });
+```
+
+### 3. Serverless Edge & Cloudflare Workers
+
+Because `rezjs` is built on universal Web Standards and REST-based GitOps, the exact same code runs in Cloudflare Workers, Vercel Edge, and AWS Lambda with zero modifications:
+
+```typescript
+// worker.ts (Cloudflare Workers / Hono)
+import { Rez } from "rezjs";
+import { z } from "zod";
+
+const ShipmentContract = z.object({
+  container_id: z.string(),
+  weight_kg: z.number(),
+  status: z.string(),
+});
+
+export default {
+  async fetch(request: Request, env: any): Promise<Response> {
+    const rez = new Rez({
+      contract: ShipmentContract,
+      gitToken: env.GITHUB_TOKEN,
+      gitRepository: env.GITHUB_REPOSITORY, // "owner/repo"
+    });
+
+    const payload = await request.json();
+    const result = await rez.ingest({ source: "vendor_feed", payload });
+
+    if (result.isQuarantined()) {
+      // Schema drift intercepted & PR automatically opened on GitHub!
+      return Response.json({
+        status: "quarantined",
+        prUrl: result.prUrl,
+        branch: result.reviewBranch,
+      }, { status: 202 });
+    }
+
+    return Response.json({ status: "success", data: result.data });
+  },
+};
 ```
 
 ---

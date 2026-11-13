@@ -1,14 +1,15 @@
 /**
- * Rez (rezjs) — Pure TypeScript AI-Native Data Resilience & Schema Drift Engine.
+ * Rez (rezjs) — Universal Pure TypeScript AI-Native Data Resilience & Schema Drift Engine.
  *
- * Intercepts schema drift, sandboxes AI-synthesized patches in WebAssembly QuickJS,
+ * Single unified architecture for Node.js, Bun, Cloudflare Workers, Vercel Edge, AWS Lambda.
+ * Intercepts schema drift, sandboxes AI patches in WebAssembly QuickJS (<1ms),
  * and enforces Git as the mandatory versioned patch ledger & review system.
  */
 
 import * as path from "node:path";
 import { IngestionResult } from "./models.js";
 import { validatePayload, extractFieldSpecs } from "./contracts.js";
-import { BasePatchCatalog, FilePatchCatalog } from "./catalog.js";
+import { BasePatchCatalog, MemoryPatchCatalog, createDefaultCatalog } from "./catalog.js";
 import { executePatch } from "./sandbox.js";
 import { createGitReviewBranch, isGitRepository } from "./git-review.js";
 import { runSelfHealingAgent } from "./ai-engine.js";
@@ -21,11 +22,14 @@ export interface RezOptions {
   contract?: ContractDefinition;
   contracts?: Record<string, ContractDefinition>;
   catalog?: BasePatchCatalog;
+  patches?: Record<string, string>;
   repoDir?: string;
   patchDir?: string;
   baseBranch?: string;
   autoPush?: boolean;
   createPullRequest?: boolean;
+  gitToken?: string;
+  gitRepository?: string;
   model?: ModelConfig | string;
 }
 
@@ -45,18 +49,39 @@ export class Rez {
   public baseBranch: string;
   public autoPush: boolean;
   public createPullRequest: boolean;
+  public gitToken?: string;
+  public gitRepository?: string;
   public modelConfig?: ModelConfig | string;
   public catalog: BasePatchCatalog;
   private contracts = new Map<string, ContractDefinition>();
 
   constructor(options: RezOptions = {}) {
-    this.repoDir = path.resolve(options.repoDir || options.config?.git?.repoDir || process.cwd());
+    const cwd = typeof process !== "undefined" && process.cwd ? process.cwd() : "/";
+    this.repoDir = path.resolve(options.repoDir || options.config?.git?.repoDir || cwd);
     this.patchDir = options.patchDir || options.config?.git?.patchDir || "patches";
     this.baseBranch = options.baseBranch || options.config?.git?.baseBranch || "main";
-    this.autoPush = options.autoPush ?? options.config?.git?.autoPush ?? Boolean(process.env.GITHUB_TOKEN && process.env.GITHUB_REPOSITORY);
-    this.createPullRequest = options.createPullRequest ?? options.config?.git?.createPullRequest ?? true;
     this.modelConfig = options.model ?? options.config?.model;
     this.defaultSchemaName = options.schema || "DefaultContract";
+
+    // Resolve Git credentials (env variables or explicit config)
+    this.gitToken =
+      options.gitToken ||
+      options.config?.git?.token ||
+      (typeof process !== "undefined" ? process.env?.GITHUB_TOKEN : undefined);
+
+    this.gitRepository =
+      options.gitRepository ||
+      options.config?.git?.repo ||
+      options.config?.git?.repository ||
+      (typeof process !== "undefined" ? process.env?.GITHUB_REPOSITORY : undefined);
+
+    this.autoPush =
+      options.autoPush ??
+      options.config?.git?.autoPush ??
+      Boolean(this.gitToken && this.gitRepository);
+
+    this.createPullRequest =
+      options.createPullRequest ?? options.config?.git?.createPullRequest ?? true;
 
     // Register user-defined contracts from options and config
     if (options.config?.contracts) {
@@ -76,8 +101,14 @@ export class Rez {
       this.contracts.set(this.defaultSchemaName, options.contract);
     }
 
-    // Default patch catalog is FilePatchCatalog rooted at the git-tracked patch directory
-    this.catalog = options.catalog ?? new FilePatchCatalog(path.join(this.repoDir, this.patchDir));
+    // Initialize patch catalog: explicit catalog > pre-seeded patches > universal runtime default
+    if (options.catalog) {
+      this.catalog = options.catalog;
+    } else if (options.patches) {
+      this.catalog = new MemoryPatchCatalog(options.patches);
+    } else {
+      this.catalog = createDefaultCatalog(this.repoDir, this.patchDir);
+    }
   }
 
   public get schemaName(): string {
@@ -105,26 +136,44 @@ export class Rez {
   }
 
   /**
-   * Verifies that the instance is running inside a Git repository.
-   * Throws an error if Git is not present, because Git is the mandatory patch ledger.
+   * Directly registers an approved patch in the active catalog (e.g. for serverless edge workers).
+   */
+  public registerPatch(sourceId: string, patchCode: string): this {
+    this.catalog.savePatch(sourceId, patchCode);
+    return this;
+  }
+
+  /**
+   * Checks whether GitOps review is available via remote GitHub credentials or local Git repository.
+   */
+  public async hasGitLedger(): Promise<boolean> {
+    if (this.gitToken && this.gitRepository && this.gitRepository.includes("/")) {
+      return true;
+    }
+    return await isGitRepository(this.repoDir);
+  }
+
+  /**
+   * Verifies that GitOps ledger access is available.
+   * Throws an error if neither local Git repository nor remote Git credentials are configured.
    */
   public async ensureGitRepository(): Promise<void> {
-    const isRepo = await isGitRepository(this.repoDir);
-    if (!isRepo) {
+    const hasAccess = await this.hasGitLedger();
+    if (!hasAccess) {
       throw new Error(
-        `[rez] Git repository is mandatory. Rez uses Git as its versioned patch ledger and review system. Please initialize a git repository ('git init') or specify a valid 'repoDir' in config.`
+        `[rez] Git repository is mandatory (or configure remote GitOps connection via GITHUB_TOKEN & GITHUB_REPOSITORY). Rez uses Git as its versioned patch ledger and review system. Please either initialize a local git repository ('git init') or configure remote GitOps credentials.`
       );
     }
   }
 
   /**
    * Primary developer ingestion API:
-   * Validates payload -> Checks Git patch catalog -> Sandboxes patch -> Synthesizes & Git-commits on drift.
+   * Validates payload -> Checks Git patch catalog -> Sandboxes patch in WASM -> Synthesizes & Git-commits on drift.
    */
   public async ingest<T = any>(options: IngestOptions<T>): Promise<IngestionResult<T>> {
     const { source, payload, schema, model } = options;
 
-    // 1. Mandatory Git check
+    // 1. Mandatory GitOps ledger check
     await this.ensureGitRepository();
 
     // 2. Resolve contract & field specifications
@@ -156,7 +205,7 @@ export class Rez {
 
     const fieldSpecs = extractFieldSpecs(contractToUse);
 
-    // 3. Fast-Path: Check active patch catalog in Git repository
+    // 3. Fast-Path: Check active patch catalog in Git repository (<0.1ms)
     const activePatch = this.catalog.getPatch(source);
     const patchVer = this.catalog.getPatchVersion(source);
 
@@ -217,7 +266,7 @@ export class Rez {
       });
     }
 
-    // 7. Mandatory GitOps Review: Create isolated review branch & Conventional Commit via simple-git
+    // 7. Universal GitOps Review: Create isolated review branch & commit via GitHub REST API or local git
     const nextVer = (this.catalog.getPatchVersion(source) || 0) + 1;
     const gitInfo = await createGitReviewBranch({
       sourceId: source,
@@ -226,12 +275,15 @@ export class Rez {
       version: nextVer,
       repoDir: this.repoDir,
       pushRemote: this.autoPush,
+      baseBranch: this.baseBranch,
+      gitToken: this.gitToken,
+      gitRepository: this.gitRepository,
       validationError: validation.error,
       customCommitMsg: healing.patchResult?.commitMessage,
       customPrBody: healing.patchResult?.prSummary,
     });
 
-    // 8. Payload Quarantine: Git is mandatory; unmerged patches are quarantined awaiting PR merge
+    // 8. Payload Quarantine: Git review is mandatory; unmerged patches are quarantined awaiting PR merge
     return new IngestionResult<T>({
       status: "PENDING_GIT_REVIEW",
       driftDetected: true,
