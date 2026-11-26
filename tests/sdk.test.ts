@@ -230,4 +230,39 @@ describe("Rez (rezjs) SDK with Mandatory Git & User Contracts", () => {
     expect(res.data?.container_id).toBe("CONT-7788");
     expect(res.data?.status).toBe("PROCESSED");
   });
+
+  it("should support patch version history and rollback on Rez instance", async () => {
+    const contract = z.object({ id: z.string(), v: z.number() });
+    const ops = new Rez({ contract, catalog: new MemoryPatchCatalog() });
+
+    ops.registerPatch("src_rb", "function transform(r) { return { id: r.id, v: 1 }; }");
+    ops.registerPatch("src_rb", "function transform(r) { return { id: r.id, v: 2 }; }");
+
+    expect(ops.listPatchVersions("src_rb")).toEqual([1, 2]);
+    const resV2 = await ops.ingest({ source: "src_rb", payload: { id: "a" } });
+    expect(resV2.data?.v).toBe(2);
+
+    const rolled = ops.rollbackPatch("src_rb");
+    expect(rolled).toBe(1);
+
+    const resV1 = await ops.ingest({ source: "src_rb", payload: { id: "a" } });
+    expect(resV1.data?.v).toBe(1);
+    expect(resV1.patchVersion).toBe(1);
+  });
+
+  it("should export pure edge entrypoint with zero node:* dependencies", async () => {
+    const edgeMod = await import("../src/edge.js");
+    const edgeOps = new edgeMod.Rez({
+      contract: z.object({ ok: z.boolean() }),
+      gitToken: "ghp_edge",
+      gitRepository: "org/worker",
+      patches: {
+        ping: "function transform(r) { return { ok: Boolean(r.up) }; }",
+      },
+    });
+
+    const res = await edgeOps.ingest({ source: "ping", payload: { up: 1 } });
+    expect(res.isSuccess()).toBe(true);
+    expect(res.data?.ok).toBe(true);
+  });
 });

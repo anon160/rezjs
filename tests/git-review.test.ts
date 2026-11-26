@@ -9,6 +9,7 @@ import {
   generatePrMarkdown,
   createGitReviewBranch,
   createGitHubReviewPr,
+  findOpenReviewPr,
   isGitRepository,
   listReviewBranches,
   toBase64,
@@ -236,5 +237,36 @@ describe("GitOps Review Engine (Local & Universal Cloud REST)", () => {
 
     expect(result.remotePrUrl).toBe("https://github.com/corp/payments/pull/101");
     expect(result.branchName).toBe("rez-patch/patch-stripe_feed-v1");
+  });
+
+  it("should detect an already-open review PR via findOpenReviewPr", async () => {
+    const mockOctokit = {
+      rest: {
+        pulls: {
+          list: vi.fn().mockResolvedValue({
+            data: [
+              {
+                number: 77,
+                html_url: "https://github.com/acme/mcp-crawler/pull/77",
+                head: { ref: "rez-patch/patch-shopify_mcp-v1" },
+              },
+            ],
+          }),
+        },
+      },
+    } as any;
+
+    const existing = await findOpenReviewPr({
+      token: "ghp_mock",
+      repoSlug: "acme/mcp-crawler",
+      sourceId: "shopify_mcp",
+      octokit: mockOctokit,
+    });
+
+    expect(existing).toEqual({
+      branchName: "rez-patch/patch-shopify_mcp-v1",
+      prUrl: "https://github.com/acme/mcp-crawler/pull/77",
+      prNumber: 77,
+    });
   });
 });

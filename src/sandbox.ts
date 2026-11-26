@@ -49,9 +49,10 @@ export async function executePatch<T = any>(
   patchCode: string,
   rawPayload: Record<string, any>,
   schemaOrSpecs?: z.ZodTypeAny | Record<string, string>,
-  timeoutMs: number = 2000
+  timeoutMs: number = 2000,
+  customQuickJs?: QuickJSWASMModule
 ): Promise<ExecutePatchResult<T>> {
-  const QuickJS = await getQuickJsInstance();
+  const QuickJS = customQuickJs ?? (await getQuickJsInstance());
   const vm = QuickJS.newContext();
 
   try {

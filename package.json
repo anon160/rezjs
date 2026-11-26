@@ -7,8 +7,16 @@
   "types": "dist/index.d.ts",
   "exports": {
     ".": {
+      "workerd": "./dist/edge.js",
+      "worker": "./dist/edge.js",
+      "browser": "./dist/edge.js",
+      "types": "./dist/index.d.ts",
       "import": "./dist/index.js",
-      "types": "./dist/index.d.ts"
+      "default": "./dist/index.js"
+    },
+    "./edge": {
+      "types": "./dist/edge.d.ts",
+      "import": "./dist/edge.js"
     }
   },
   "files": [
@@ -39,7 +47,7 @@
     "quickjs",
     "webassembly"
   ],
-  "author": "",
+  "author": "Rez Contributors",
   "license": "Apache-2.0",
   "dependencies": {
     "@ai-sdk/anthropic": "^1.1.0",
@@ -48,8 +56,10 @@
     "@octokit/rest": "^21.1.0",
     "ai": "^4.1.0",
     "quickjs-emscripten": "^0.31.0",
-    "simple-git": "^4.0.2",
     "zod": "^3.24.0"
+  },
+  "optionalDependencies": {
+    "simple-git": "^4.0.2"
   },
   "devDependencies": {
     "@types/node": "^22.13.0",

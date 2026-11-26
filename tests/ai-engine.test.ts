@@ -93,4 +93,24 @@ describe("AI Engine & Multi-Provider Resolver", () => {
     // Restore env
     process.env = originalEnv;
   });
+
+  it("should accept explicit apiKey in model config for edge runtimes without process.env", () => {
+    const originalEnv = { ...process.env };
+    delete process.env.GEMINI_API_KEY;
+    delete process.env.GOOGLE_GENERATIVE_AI_API_KEY;
+    delete process.env.GOOGLE_API_KEY;
+    delete process.env.OPENAI_API_KEY;
+
+    const edgeConfig = { provider: "google", name: "gemini-2.5-flash", apiKey: "worker-secret-key" };
+    expect(hasConfiguredCredentials(edgeConfig)).toBe(true);
+
+    const model = resolveLanguageModel(edgeConfig);
+    expect(model).toBeDefined();
+    expect(model.modelId).toBe("gemini-2.5-flash");
+
+    const openaiEdge = resolveLanguageModel({ provider: "openai", apiKey: "sk-worker" });
+    expect(openaiEdge.modelId).toBe("gpt-4o");
+
+    process.env = originalEnv;
+  });
 });

@@ -1,65 +1,19 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { BasePatchCatalog, MemoryPatchCatalog } from "./catalog-memory.js";
 
-export interface BasePatchCatalog {
-  getPatch(sourceId: string): string | null;
-  savePatch(sourceId: string, patchCode: string): number;
-  getPatchVersion(sourceId: string): number | null;
-  clear(): void;
-  getSources?(): string[];
-}
+export type { BasePatchCatalog } from "./catalog-memory.js";
+export { MemoryPatchCatalog } from "./catalog-memory.js";
 
 /**
- * Universal in-memory patch catalog.
- * Zero filesystem, zero database, sub-millisecond hot-patching.
- * Ideal for Cloudflare Workers, Vercel Edge, AWS Lambda, and testing.
- */
-export class MemoryPatchCatalog implements BasePatchCatalog {
-  private patches = new Map<string, string>();
-  private versions = new Map<string, number>();
-
-  constructor(initialPatches?: Record<string, string>) {
-    if (initialPatches) {
-      for (const [source, code] of Object.entries(initialPatches)) {
-        this.savePatch(source, code);
-      }
-    }
-  }
-
-  public getPatch(sourceId: string): string | null {
-    return this.patches.get(sourceId) ?? null;
-  }
-
-  public savePatch(sourceId: string, patchCode: string): number {
-    const currentVersion = this.versions.get(sourceId) ?? 0;
-    const newVersion = currentVersion + 1;
-    this.patches.set(sourceId, patchCode);
-    this.versions.set(sourceId, newVersion);
-    return newVersion;
-  }
-
-  public getPatchVersion(sourceId: string): number | null {
-    return this.versions.get(sourceId) ?? null;
-  }
-
-  public getSources(): string[] {
-    return Array.from(this.patches.keys());
-  }
-
-  public clear(): void {
-    this.patches.clear();
-    this.versions.clear();
-  }
-}
-
-/**
- * Resilient GitOps filesystem patch catalog.
- * Reads and writes versioned patch files (e.g. `patches/patch_<source>_v<version>.ts`).
+ * Resilient GitOps filesystem patch catalog with version history & rollback support.
+ * Reads and writes versioned patch files (e.g. `patches/patch_<source>_v<version>.js`).
  * Gracefully falls back to memory cache if running in read-only / edge environments.
  */
 export class FilePatchCatalog implements BasePatchCatalog {
   private patchesDir: string;
-  private memoryCache = new Map<string, { code: string; version: number }>();
+  private history = new Map<string, Map<number, string>>();
+  private activeVersions = new Map<string, number>();
 
   constructor(patchesDir?: string) {
     this.patchesDir = patchesDir ? path.resolve(patchesDir) : path.resolve(process.cwd(), "patches");
@@ -78,7 +32,10 @@ export class FilePatchCatalog implements BasePatchCatalog {
   }
 
   public reloadFromDisk(): void {
-    this.memoryCache.clear();
+    const previousActive = new Map(this.activeVersions);
+    this.history.clear();
+    this.activeVersions.clear();
+
     try {
       if (!fs.existsSync(this.patchesDir)) return;
 
@@ -104,10 +61,24 @@ export class FilePatchCatalog implements BasePatchCatalog {
           const fullPath = path.join(this.patchesDir, file);
           const code = fs.readFileSync(fullPath, "utf-8");
 
-          const existing = this.memoryCache.get(sourceId);
-          if (!existing || version > existing.version) {
-            this.memoryCache.set(sourceId, { code, version });
+          let versionsMap = this.history.get(sourceId);
+          if (!versionsMap) {
+            versionsMap = new Map<number, string>();
+            this.history.set(sourceId, versionsMap);
           }
+          versionsMap.set(version, code);
+
+          const currentActive = this.activeVersions.get(sourceId);
+          if (currentActive === undefined || version > currentActive) {
+            this.activeVersions.set(sourceId, version);
+          }
+        }
+      }
+
+      // Preserve explicit rollback pointers if still valid on disk
+      for (const [sourceId, pinnedVer] of previousActive.entries()) {
+        if (this.history.get(sourceId)?.has(pinnedVer)) {
+          this.activeVersions.set(sourceId, pinnedVer);
         }
       }
     } catch {
@@ -118,37 +89,77 @@ export class FilePatchCatalog implements BasePatchCatalog {
   public getPatch(sourceId: string): string | null {
     this.reloadFromDisk();
     const cleanId = this.sanitize(sourceId);
-    return this.memoryCache.get(cleanId)?.code ?? null;
+    const activeVer = this.activeVersions.get(cleanId);
+    if (activeVer === undefined) return null;
+    return this.history.get(cleanId)?.get(activeVer) ?? null;
   }
 
   public savePatch(sourceId: string, patchCode: string): number {
     const cleanId = this.sanitize(sourceId);
-    const currentVer = this.memoryCache.get(cleanId)?.version ?? 0;
-    const newVer = currentVer + 1;
+    let versionsMap = this.history.get(cleanId);
+    if (!versionsMap) {
+      versionsMap = new Map<number, string>();
+      this.history.set(cleanId, versionsMap);
+    }
+    const maxVer = versionsMap.size > 0 ? Math.max(...versionsMap.keys()) : 0;
+    const newVer = maxVer + 1;
 
     try {
-      const filename = `patch_${cleanId}_v${newVer}.ts`;
+      const filename = `patch_${cleanId}_v${newVer}.js`;
       const filepath = path.join(this.patchesDir, filename);
       fs.writeFileSync(filepath, patchCode, "utf-8");
     } catch {
       // In read-only or edge environment, memory cache is maintained
     }
 
-    this.memoryCache.set(cleanId, { code: patchCode, version: newVer });
+    versionsMap.set(newVer, patchCode);
+    this.activeVersions.set(cleanId, newVer);
     return newVer;
   }
 
   public getPatchVersion(sourceId: string): number | null {
     const cleanId = this.sanitize(sourceId);
-    return this.memoryCache.get(cleanId)?.version ?? null;
+    return this.activeVersions.get(cleanId) ?? null;
+  }
+
+  public listPatchVersions(sourceId: string): number[] {
+    this.reloadFromDisk();
+    const cleanId = this.sanitize(sourceId);
+    const versionsMap = this.history.get(cleanId);
+    if (!versionsMap) return [];
+    return Array.from(versionsMap.keys()).sort((a, b) => a - b);
+  }
+
+  public rollbackPatch(sourceId: string, targetVersion?: number): number | null {
+    this.reloadFromDisk();
+    const cleanId = this.sanitize(sourceId);
+    const versionsMap = this.history.get(cleanId);
+    const currentVer = this.activeVersions.get(cleanId);
+    if (!versionsMap || currentVer === undefined) return null;
+
+    if (targetVersion !== undefined) {
+      if (!versionsMap.has(targetVersion)) return null;
+      this.activeVersions.set(cleanId, targetVersion);
+      return targetVersion;
+    }
+
+    const earlierVersions = Array.from(versionsMap.keys())
+      .filter((v) => v < currentVer)
+      .sort((a, b) => b - a);
+
+    if (earlierVersions.length === 0) return null;
+    const prevVer = earlierVersions[0];
+    this.activeVersions.set(cleanId, prevVer);
+    return prevVer;
   }
 
   public getSources(): string[] {
-    return Array.from(this.memoryCache.keys());
+    return Array.from(this.history.keys());
   }
 
   public clear(): void {
-    this.memoryCache.clear();
+    this.history.clear();
+    this.activeVersions.clear();
     try {
       if (fs.existsSync(this.patchesDir)) {
         const files = fs.readdirSync(this.patchesDir);

@@ -1,8 +1,9 @@
 import { generateObject, createProviderRegistry, LanguageModel } from "ai";
-import { google } from "@ai-sdk/google";
+import { google, createGoogleGenerativeAI } from "@ai-sdk/google";
 import { openai, createOpenAI } from "@ai-sdk/openai";
-import { anthropic } from "@ai-sdk/anthropic";
+import { anthropic, createAnthropic } from "@ai-sdk/anthropic";
 import { z } from "zod";
+import type { QuickJSWASMModule } from "quickjs-emscripten";
 import { executePatch, cleanPatchCode } from "./sandbox.js";
 
 export const PatchResultSchema = z.object({
@@ -12,6 +13,10 @@ export const PatchResultSchema = z.object({
 });
 
 export type PatchResult = z.infer<typeof PatchResultSchema>;
+
+function getEnv(key: string): string | undefined {
+  return typeof process !== "undefined" ? process.env?.[key] : undefined;
+}
 
 /**
  * OpenCode-style unified multi-provider registry.
@@ -25,109 +30,176 @@ export function createUnifiedModelRegistry() {
     // Universal OpenAI-compatible endpoints:
     openrouter: createOpenAI({
       baseURL: "https://openrouter.ai/api/v1",
-      apiKey: process.env.OPENROUTER_API_KEY || "",
+      apiKey: getEnv("OPENROUTER_API_KEY") || "",
     }),
     deepseek: createOpenAI({
       baseURL: "https://api.deepseek.com/v1",
-      apiKey: process.env.DEEPSEEK_API_KEY || "",
+      apiKey: getEnv("DEEPSEEK_API_KEY") || "",
     }),
     groq: createOpenAI({
       baseURL: "https://api.groq.com/openai/v1",
-      apiKey: process.env.GROQ_API_KEY || "",
+      apiKey: getEnv("GROQ_API_KEY") || "",
     }),
     ollama: createOpenAI({
-      baseURL: process.env.OLLAMA_BASE_URL || "http://localhost:11434/v1",
+      baseURL: getEnv("OLLAMA_BASE_URL") || "http://localhost:11434/v1",
       apiKey: "ollama",
     }),
   });
 }
 
-export function hasConfiguredCredentials(): boolean {
+export function hasConfiguredCredentials(
+  modelOverride?: string | { apiKey?: string; baseURL?: string; [key: string]: any }
+): boolean {
+  if (typeof modelOverride === "object" && modelOverride !== null) {
+    if (modelOverride.apiKey || modelOverride.baseURL) {
+      return true;
+    }
+  }
   return Boolean(
-    process.env.GEMINI_API_KEY ||
-    process.env.GOOGLE_GENERATIVE_AI_API_KEY ||
-    process.env.GOOGLE_API_KEY ||
-    process.env.OPENROUTER_API_KEY ||
-    process.env.OPENAI_API_KEY ||
-    process.env.ANTHROPIC_API_KEY ||
-    process.env.DEEPSEEK_API_KEY ||
-    process.env.GROQ_API_KEY ||
-    process.env.OLLAMA_BASE_URL
+    getEnv("GEMINI_API_KEY") ||
+    getEnv("GOOGLE_GENERATIVE_AI_API_KEY") ||
+    getEnv("GOOGLE_API_KEY") ||
+    getEnv("OPENROUTER_API_KEY") ||
+    getEnv("OPENAI_API_KEY") ||
+    getEnv("ANTHROPIC_API_KEY") ||
+    getEnv("DEEPSEEK_API_KEY") ||
+    getEnv("GROQ_API_KEY") ||
+    getEnv("OLLAMA_BASE_URL")
   );
 }
 
+const DEFAULT_MODELS: Record<string, string> = {
+  google: "gemini-2.5-flash",
+  openai: "gpt-4o",
+  anthropic: "claude-3-5-sonnet-latest",
+  openrouter: "google/gemini-2.5-flash",
+  deepseek: "deepseek-chat",
+  groq: "llama-3.3-70b-versatile",
+  ollama: "qwen2.5-coder",
+};
+
+function inferProviderFromModelName(name: string): string {
+  if (name.startsWith("gemini")) return "google";
+  if (name.startsWith("claude")) return "anthropic";
+  if (name.startsWith("gpt") || name.startsWith("o1") || name.startsWith("o3")) return "openai";
+  if (name.startsWith("qwen") || name.startsWith("llama")) return "ollama";
+  if (name.startsWith("deepseek")) return "deepseek";
+  return "google";
+}
+
+function resolveWithExplicitApiKey(
+  provider: string,
+  modelName: string,
+  apiKey: string,
+  baseURL?: string
+): LanguageModel {
+  if (baseURL) {
+    return createOpenAI({ baseURL, apiKey })(modelName);
+  }
+  switch (provider) {
+    case "google":
+      return createGoogleGenerativeAI({ apiKey })(modelName);
+    case "openai":
+      return createOpenAI({ apiKey })(modelName);
+    case "anthropic":
+      return createAnthropic({ apiKey })(modelName);
+    case "openrouter":
+      return createOpenAI({ baseURL: "https://openrouter.ai/api/v1", apiKey })(modelName);
+    case "deepseek":
+      return createOpenAI({ baseURL: "https://api.deepseek.com/v1", apiKey })(modelName);
+    case "groq":
+      return createOpenAI({ baseURL: "https://api.groq.com/openai/v1", apiKey })(modelName);
+    case "ollama":
+      return createOpenAI({
+        baseURL: getEnv("OLLAMA_BASE_URL") || "http://localhost:11434/v1",
+        apiKey: apiKey || "ollama",
+      })(modelName);
+    default:
+      return createOpenAI({ apiKey })(modelName);
+  }
+}
+
 /**
- * Resolves any model string dynamically through the unified registry.
- * Accepts formats:
- * - 'google:gemini-2.5-flash'
- * - 'anthropic:claude-3-5-sonnet'
- * - 'openai:gpt-4o'
- * - 'openrouter:meta-llama/llama-3.3-70b-instruct'
- * - 'deepseek:deepseek-chat'
- * - 'groq:llama-3.3-70b-versatile'
- * - 'ollama:qwen2.5-coder'
+ * Resolves any model string or config object dynamically through the unified registry.
+ * Supports explicit `apiKey` & `baseURL` for edge runtimes (Cloudflare Workers `env`) without `process.env`.
  */
 export function resolveLanguageModel(
   modelOverride?: string | { model?: string; provider?: string; name?: string; fallback?: string; baseURL?: string; apiKey?: string }
 ): LanguageModel {
   if (typeof modelOverride === "object" && modelOverride !== null) {
-    if (modelOverride.baseURL) {
-      const customOpenAI = createOpenAI({
-        baseURL: modelOverride.baseURL,
-        apiKey: modelOverride.apiKey || "custom",
-      });
-      const modelName = modelOverride.name || modelOverride.model || "default";
-      return customOpenAI(modelName);
-    }
     const requestedStr =
       modelOverride.model ||
       (modelOverride.provider && modelOverride.name ? `${modelOverride.provider}:${modelOverride.name}` : undefined);
+
+    if (modelOverride.apiKey || modelOverride.baseURL) {
+      let provider = modelOverride.provider;
+      let modelName = modelOverride.name;
+
+      if (requestedStr && requestedStr.includes(":")) {
+        const idx = requestedStr.indexOf(":");
+        provider = provider || requestedStr.slice(0, idx);
+        modelName = modelName || requestedStr.slice(idx + 1);
+      } else if (requestedStr) {
+        modelName = modelName || requestedStr;
+      }
+
+      if (!provider && modelName) {
+        provider = inferProviderFromModelName(modelName);
+      }
+      provider = provider || "google";
+      modelName = modelName || DEFAULT_MODELS[provider] || "default";
+
+      return resolveWithExplicitApiKey(
+        provider,
+        modelName,
+        modelOverride.apiKey || "custom",
+        modelOverride.baseURL
+      );
+    }
+
+    if (modelOverride.provider && !requestedStr) {
+      const defaultName = DEFAULT_MODELS[modelOverride.provider] || "gemini-2.5-flash";
+      return resolveLanguageModel(`${modelOverride.provider}:${defaultName}`);
+    }
+
     return resolveLanguageModel(requestedStr);
   }
 
   const registry = createUnifiedModelRegistry();
   const requested =
     modelOverride ||
-    process.env.REZ_MODEL ||
-    process.env.AUTODATAOPS_MODEL ||
-    process.env.RESILIENT_LLM_MODEL;
+    getEnv("REZ_MODEL") ||
+    getEnv("AUTODATAOPS_MODEL") ||
+    getEnv("RESILIENT_LLM_MODEL");
 
   if (requested) {
     if (requested.includes(":")) {
       return registry.languageModel(requested as any);
     }
-    // Shorthand prefixes
-    if (requested.startsWith("gemini")) return registry.languageModel(`google:${requested}` as any);
-    if (requested.startsWith("claude")) return registry.languageModel(`anthropic:${requested}` as any);
-    if (requested.startsWith("gpt") || requested.startsWith("o1") || requested.startsWith("o3")) {
-      return registry.languageModel(`openai:${requested}` as any);
-    }
-    if (requested.startsWith("qwen") || requested.startsWith("llama")) {
-      return registry.languageModel(`ollama:${requested}` as any);
-    }
-    return registry.languageModel(`google:${requested}` as any);
+    const provider = inferProviderFromModelName(requested);
+    return registry.languageModel(`${provider}:${requested}` as any);
   }
 
   // Auto-detect based on available active API keys
-  if (process.env.GEMINI_API_KEY || process.env.GOOGLE_GENERATIVE_AI_API_KEY || process.env.GOOGLE_API_KEY) {
+  if (getEnv("GEMINI_API_KEY") || getEnv("GOOGLE_GENERATIVE_AI_API_KEY") || getEnv("GOOGLE_API_KEY")) {
     return registry.languageModel("google:gemini-2.5-flash");
   }
-  if (process.env.OPENROUTER_API_KEY) {
+  if (getEnv("OPENROUTER_API_KEY")) {
     return registry.languageModel("openrouter:google/gemini-2.5-flash");
   }
-  if (process.env.OPENAI_API_KEY) {
+  if (getEnv("OPENAI_API_KEY")) {
     return registry.languageModel("openai:gpt-4o");
   }
-  if (process.env.ANTHROPIC_API_KEY) {
+  if (getEnv("ANTHROPIC_API_KEY")) {
     return registry.languageModel("anthropic:claude-3-5-sonnet-latest");
   }
-  if (process.env.DEEPSEEK_API_KEY) {
+  if (getEnv("DEEPSEEK_API_KEY")) {
     return registry.languageModel("deepseek:deepseek-chat");
   }
-  if (process.env.GROQ_API_KEY) {
+  if (getEnv("GROQ_API_KEY")) {
     return registry.languageModel("groq:llama-3.3-70b-versatile");
   }
-  if (process.env.OLLAMA_BASE_URL) {
+  if (getEnv("OLLAMA_BASE_URL")) {
     return registry.languageModel("ollama:qwen2.5-coder");
   }
 
@@ -140,7 +212,7 @@ function buildSystemPrompt(schemaName: string, fieldSpecs: Record<string, string
 An external vendor API feed broke due to schema drift.
 
 Your job:
-1. Generate a JavaScript function \`function transform(raw) { ... }\` that maps the broken JSON into the user's target contract.
+1. Generate a pure JavaScript function \`function transform(raw) { ... }\` that maps the broken JSON into the user's target contract.
 2. Ensure all target fields are mapped and converted properly.
 3. Unit conversions: convert lbs to kg (divide by 2.20462) if necessary.
 4. Date conversions: normalize dates to YYYY-MM-DD.
@@ -150,7 +222,7 @@ TARGET CONTRACT SCHEMA — ${schemaName}:
 ${specLines.join("\n")}
 
 Rules:
-- Output valid JavaScript with no markdown fences.
+- Output valid ES2020 JavaScript with NO TypeScript type annotations and NO markdown fences.
 - Do NOT use require(), import, or process.
 `;
 }
@@ -168,6 +240,7 @@ export async function runSelfHealingAgent(options: {
   schemaName?: string;
   validationError?: string;
   modelOverride?: string | Record<string, any>;
+  quickjs?: QuickJSWASMModule;
 }): Promise<SelfHealingResponse> {
   const {
     brokenPayload,
@@ -175,18 +248,19 @@ export async function runSelfHealingAgent(options: {
     schemaName = "DynamicContract",
     validationError = "Schema validation failed",
     modelOverride,
+    quickjs,
   } = options;
 
-  if (!hasConfiguredCredentials()) {
+  if (!hasConfiguredCredentials(modelOverride as any)) {
     return {
       success: false,
       patchCode: "",
-      logs: "No LLM API key configured (set GEMINI_API_KEY, OPENROUTER_API_KEY, OPENAI_API_KEY, ANTHROPIC_API_KEY, DEEPSEEK_API_KEY, GROQ_API_KEY, or OLLAMA_BASE_URL). AI self-healing disabled.",
+      logs: "No LLM API key configured (set GEMINI_API_KEY, OPENROUTER_API_KEY, OPENAI_API_KEY, ANTHROPIC_API_KEY, DEEPSEEK_API_KEY, GROQ_API_KEY, OLLAMA_BASE_URL, or pass model.apiKey). AI self-healing disabled.",
     };
   }
 
   try {
-    const model = resolveLanguageModel(modelOverride);
+    const model = resolveLanguageModel(modelOverride as any);
     const systemPrompt = buildSystemPrompt(schemaName, fieldSpecs);
 
     const userPrompt = `BROKEN RAW PAYLOAD:
@@ -211,7 +285,7 @@ Synthesize the transform(raw) function, conventional commit message, and PR summ
     const cleanCode = cleanPatchCode(patchResult.patchCode);
 
     // Verify in WebAssembly QuickJS isolate sandbox
-    const execRes = await executePatch(cleanCode, brokenPayload, fieldSpecs);
+    const execRes = await executePatch(cleanCode, brokenPayload, fieldSpecs, 2000, quickjs);
 
     if (execRes.success) {
       return {

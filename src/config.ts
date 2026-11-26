@@ -1,6 +1,3 @@
-import * as fs from "node:fs";
-import * as path from "node:path";
-import { pathToFileURL } from "node:url";
 import { z } from "zod";
 
 export interface GitConfig {
@@ -58,7 +55,7 @@ export interface ModelConfig {
    */
   baseURL?: string;
   /**
-   * Custom API Key.
+   * Custom API Key (essential for Cloudflare Workers / edge runtimes without process.env).
    */
   apiKey?: string;
 }
@@ -105,35 +102,44 @@ const CONFIG_CANDIDATES = [
 
 /**
  * Discovers and loads configuration from disk or returns defaults.
- * Edge-safe: returns default configuration if filesystem is unavailable.
+ * Edge-safe: zero static node:* imports; returns default configuration if filesystem is unavailable.
  */
 export async function loadConfig(
   explicitConfig?: RezConfig,
   cwd?: string
 ): Promise<RezConfig> {
   let diskConfig: RezConfig = {};
-  const hasFs = typeof fs !== "undefined" && typeof fs.existsSync === "function";
-  const root = cwd ? path.resolve(cwd) : (typeof process !== "undefined" && process.cwd ? process.cwd() : "/");
+  const isNode = typeof process !== "undefined" && typeof process.versions?.node === "string";
+  const root = cwd || (typeof process !== "undefined" && process.cwd ? process.cwd() : "/");
 
-  if (hasFs) {
-    for (const filename of CONFIG_CANDIDATES) {
-      const fullPath = path.join(root, filename);
-      if (fs.existsSync(fullPath)) {
-        try {
-          if (filename.endsWith(".json")) {
-            const raw = fs.readFileSync(fullPath, "utf-8");
-            diskConfig = JSON.parse(raw);
-            break;
-          } else {
-            const fileUrl = pathToFileURL(fullPath).href;
-            const imported = await import(fileUrl);
-            diskConfig = imported.default || imported;
-            break;
+  if (isNode) {
+    try {
+      const fs = await import("node:fs");
+      const path = await import("node:path");
+      const { pathToFileURL } = await import("node:url");
+      const resolvedRoot = path.resolve(root);
+
+      for (const filename of CONFIG_CANDIDATES) {
+        const fullPath = path.join(resolvedRoot, filename);
+        if (fs.existsSync(fullPath)) {
+          try {
+            if (filename.endsWith(".json")) {
+              const raw = fs.readFileSync(fullPath, "utf-8");
+              diskConfig = JSON.parse(raw);
+              break;
+            } else {
+              const fileUrl = pathToFileURL(fullPath).href;
+              const imported = await import(fileUrl);
+              diskConfig = imported.default || imported;
+              break;
+            }
+          } catch (err: any) {
+            console.warn(`[rez] Warning: failed to load config from ${filename}: ${err?.message || err}`);
           }
-        } catch (err: any) {
-          console.warn(`[rez] Warning: failed to load config from ${filename}: ${err?.message || err}`);
         }
       }
+    } catch {
+      // Edge / restricted environment without node:fs
     }
   }
 
@@ -156,7 +162,7 @@ export async function loadConfig(
     ...(explicitConfig?.git || {}),
   };
 
-  let mergedModel: ModelConfig | string | undefined =
+  const mergedModel: ModelConfig | string | undefined =
     explicitConfig?.model ??
     diskConfig.model ??
     (typeof process !== "undefined"
