@@ -15,6 +15,8 @@ import {
 } from "./git-ops.js";
 import { runSelfHealingAgent } from "./ai-engine.js";
 import { RezConfig, ModelConfig, ContractDefinition, defineConfig, loadConfig } from "./config.js";
+import { parseRawInput, InputFormat } from "./parsers.js";
+import { fetchDocsContext, DocsResolver } from "./docs-fetcher.js";
 
 export interface RezRuntimeAdapter {
   createDefaultCatalog: (repoDir: string, patchDir: string) => BasePatchCatalog;
@@ -48,15 +50,20 @@ export interface RezOptions {
   model?: ModelConfig | string;
   quickjs?: QuickJSWASMModule;
   deduplicateDrift?: boolean;
+  docsUrl?: string | string[];
+  resolveDocs?: DocsResolver;
 }
 
 export type AutoDataOpsOptions = RezOptions;
 
 export interface IngestOptions<T = any> {
   source: string;
-  payload: Record<string, any>;
+  payload: Record<string, any> | any[] | string;
+  format?: InputFormat;
   schema?: string | ContractDefinition;
   model?: ModelConfig | string;
+  docsUrl?: string | string[];
+  resolveDocs?: DocsResolver;
 }
 
 interface CachedPendingReview {
@@ -79,6 +86,8 @@ export class Rez {
   public catalog: BasePatchCatalog;
   public quickjs?: QuickJSWASMModule;
   public deduplicateDrift: boolean;
+  public docsUrl?: string | string[];
+  public resolveDocs?: DocsResolver;
 
   private contracts = new Map<string, ContractDefinition>();
   private pendingReviews = new Map<string, CachedPendingReview>();
@@ -94,6 +103,8 @@ export class Rez {
     this.defaultSchemaName = options.schema || "DefaultContract";
     this.quickjs = options.quickjs;
     this.deduplicateDrift = options.deduplicateDrift ?? true;
+    this.docsUrl = options.docsUrl;
+    this.resolveDocs = options.resolveDocs;
 
     this.gitToken =
       options.gitToken ||
@@ -214,9 +225,11 @@ export class Rez {
   }
 
   public async ingest<T = any>(options: IngestOptions<T>): Promise<IngestionResult<T>> {
-    const { source, payload, schema, model } = options;
+    const { source, payload, format = "auto", schema, model, docsUrl, resolveDocs } = options;
 
     await this.ensureGitRepository();
+
+    const { parsed: parsedPayload, detectedFormat } = parseRawInput(payload, format);
 
     let contractToUse: ContractDefinition;
     let schemaName: string;
@@ -251,7 +264,7 @@ export class Rez {
     const patchVer = this.catalog.getPatchVersion(source);
 
     if (activePatch) {
-      const patchExec = await executePatch<T>(activePatch, payload, contractToUse, 2000, this.quickjs);
+      const patchExec = await executePatch<T>(activePatch, parsedPayload, contractToUse, 2000, this.quickjs);
       if (patchExec.success && patchExec.data !== undefined) {
         return new IngestionResult<T>({
           status: "SUCCESS",
@@ -265,7 +278,7 @@ export class Rez {
     }
 
     // Baseline: Validate payload directly against contract
-    const validation = validatePayload<T>(payload, contractToUse);
+    const validation = validatePayload<T>(parsedPayload, contractToUse);
     if (validation.isValid && validation.data !== undefined) {
       return new IngestionResult<T>({
         status: "SUCCESS",
@@ -306,11 +319,14 @@ export class Rez {
     const healingPromise = this.healAndCreateReview<T>({
       source,
       schemaName,
-      payload,
+      payload: parsedPayload,
+      inputFormat: detectedFormat,
       contractToUse,
       fieldSpecs,
       validationError: validation.error,
       modelOverride: model || this.modelConfig,
+      docsUrl: docsUrl ?? this.docsUrl,
+      resolveDocs: resolveDocs ?? this.resolveDocs,
       dedupKey,
     });
 
@@ -328,21 +344,27 @@ export class Rez {
   private async healAndCreateReview<T>(params: {
     source: string;
     schemaName: string;
-    payload: Record<string, any>;
+    payload: any;
+    inputFormat: string;
     contractToUse: ContractDefinition;
     fieldSpecs: Record<string, string>;
     validationError?: string;
     modelOverride?: ModelConfig | string;
+    docsUrl?: string | string[];
+    resolveDocs?: DocsResolver;
     dedupKey: string;
   }): Promise<IngestionResult<T>> {
     const {
       source,
       schemaName,
       payload,
+      inputFormat,
       contractToUse,
       fieldSpecs,
       validationError,
       modelOverride,
+      docsUrl,
+      resolveDocs,
       dedupKey,
     } = params;
 
@@ -375,12 +397,29 @@ export class Rez {
       }
     }
 
+    // Fetch optional vendor documentation / changelog context before AI synthesis
+    const docsContext =
+      docsUrl || resolveDocs
+        ? await fetchDocsContext({
+            docsUrl,
+            resolveDocs,
+            context: {
+              source,
+              schemaName,
+              inputFormat,
+              validationError,
+            },
+          })
+        : undefined;
+
     // Synthesize patch using AI engine
     const healing = await runSelfHealingAgent({
       brokenPayload: payload,
       fieldSpecs,
       schemaName,
       validationError,
+      inputFormat,
+      docsContext,
       modelOverride: modelOverride as any,
       quickjs: this.quickjs,
     });

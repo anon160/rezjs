@@ -43,3 +43,5 @@ export * from "./sandbox.js";
 export * from "./git-review.js";
 export * from "./ai-engine.js";
 export * from "./config.js";
+export * from "./parsers.js";
+export * from "./docs-fetcher.js";

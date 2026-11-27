@@ -47,7 +47,7 @@ export interface ExecutePatchResult<T = any> {
  */
 export async function executePatch<T = any>(
   patchCode: string,
-  rawPayload: Record<string, any>,
+  rawPayload: any,
   schemaOrSpecs?: z.ZodTypeAny | Record<string, string>,
   timeoutMs: number = 2000,
   customQuickJs?: QuickJSWASMModule

@@ -206,17 +206,29 @@ export function resolveLanguageModel(
   return registry.languageModel("google:gemini-2.5-flash");
 }
 
-function buildSystemPrompt(schemaName: string, fieldSpecs: Record<string, string>): string {
+function buildSystemPrompt(
+  schemaName: string,
+  fieldSpecs: Record<string, string>,
+  inputFormat: string = "json"
+): string {
   const specLines = Object.entries(fieldSpecs).map(([name, type]) => `- ${name} (${type})`);
+  const formatHint =
+    inputFormat === "text"
+      ? "The `raw` argument is a raw text string; extract and parse fields into the target contract."
+      : inputFormat === "csv" || inputFormat === "tsv"
+      ? "The `raw` argument is an array of parsed row objects from a delimited feed."
+      : `The \`raw\` argument is a parsed ${inputFormat.toUpperCase()} structure.`;
+
   return `You are an expert DataOps AI Infrastructure Mechanic.
-An external vendor API feed broke due to schema drift.
+An external vendor feed (${inputFormat.toUpperCase()}) broke due to schema or format drift.
 
 Your job:
-1. Generate a pure JavaScript function \`function transform(raw) { ... }\` that maps the broken JSON into the user's target contract.
-2. Ensure all target fields are mapped and converted properly.
-3. Unit conversions: convert lbs to kg (divide by 2.20462) if necessary.
-4. Date conversions: normalize dates to YYYY-MM-DD.
-5. Provide an informative Conventional Commit message and a Markdown PR summary.
+1. Generate a pure JavaScript function \`function transform(raw) { ... }\` that maps the broken input into the user's target contract.
+2. ${formatHint}
+3. Ensure all target fields are mapped and converted properly.
+4. Unit conversions: convert lbs to kg (divide by 2.20462) if necessary.
+5. Date conversions: normalize dates to YYYY-MM-DD.
+6. Provide an informative Conventional Commit message and a Markdown PR summary.
 
 TARGET CONTRACT SCHEMA — ${schemaName}:
 ${specLines.join("\n")}
@@ -235,10 +247,12 @@ export interface SelfHealingResponse {
 }
 
 export async function runSelfHealingAgent(options: {
-  brokenPayload: Record<string, any>;
+  brokenPayload: any;
   fieldSpecs?: Record<string, string>;
   schemaName?: string;
   validationError?: string;
+  inputFormat?: string;
+  docsContext?: string;
   modelOverride?: string | Record<string, any>;
   quickjs?: QuickJSWASMModule;
 }): Promise<SelfHealingResponse> {
@@ -247,6 +261,8 @@ export async function runSelfHealingAgent(options: {
     fieldSpecs = {},
     schemaName = "DynamicContract",
     validationError = "Schema validation failed",
+    inputFormat = "json",
+    docsContext,
     modelOverride,
     quickjs,
   } = options;
@@ -261,16 +277,26 @@ export async function runSelfHealingAgent(options: {
 
   try {
     const model = resolveLanguageModel(modelOverride as any);
-    const systemPrompt = buildSystemPrompt(schemaName, fieldSpecs);
+    const systemPrompt = buildSystemPrompt(schemaName, fieldSpecs, inputFormat);
+    const serializedBroken =
+      typeof brokenPayload === "string"
+        ? brokenPayload
+        : JSON.stringify(brokenPayload, null, 2);
 
-    const userPrompt = `BROKEN RAW PAYLOAD:
-${JSON.stringify(brokenPayload, null, 2)}
+    const docsSection = docsContext
+      ? `\n\nVENDOR DOCUMENTATION / CHANGELOG:\n${docsContext}`
+      : "";
+
+    const userPrompt = `INPUT FORMAT: ${inputFormat}
+
+BROKEN RAW PAYLOAD:
+${serializedBroken}
 
 VALIDATION ERROR:
 ${validationError}
 
 TARGET SCHEMA: ${schemaName}
-${JSON.stringify(fieldSpecs, null, 2)}
+${JSON.stringify(fieldSpecs, null, 2)}${docsSection}
 
 Synthesize the transform(raw) function, conventional commit message, and PR summary.`;
 
