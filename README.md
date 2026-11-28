@@ -45,6 +45,8 @@ flowchart TD
 * **🔒 WebAssembly QuickJS Sandboxing**: Executes AI-generated code securely in-process with mathematical runtime isolation (<1ms). No Docker daemon required.
 * **🧠 Multi-Provider AI Registry**: Connect to Google, OpenAI, Anthropic, OpenRouter, DeepSeek, Groq, or local Ollama instances through a single unified API.
 * **⚡ Hot-Patch Fast Path**: Pre-approved patches execute from memory in <0.1ms with zero filesystem or database roundtrips.
+* **📦 Multi-Format Ingestion**: Automatically parses and normalizes **JSON, CSV, TSV, XML, YAML, key-value/logfmt, and raw text** into strict Zod contracts.
+* **📚 Vendor Docs & Changelog Context**: Optionally pass `docsUrl` (HTML/Markdown/OpenAPI) or a custom `resolveDocs` hook to guide AI healing on semantic drift.
 * **⚙️ Type-Safe `defineConfig`**: Modern configuration discovery (`rez.config.ts`) with full TypeScript autocomplete.
 
 ---
@@ -211,6 +213,39 @@ const result = await instance.ingest({
 if (result.isSuccess()) {
   console.log("Processed order:", result.data.order_id);
 }
+```
+
+---
+
+## 📦 Multi-Format Ingestion & Vendor Docs
+
+Rez isn't limited to JSON—`ingest()` accepts raw **CSV, TSV, XML, YAML, key-value/logfmt, JSON, and plain text** strings (auto-detected by default, or set explicitly via `format`).
+
+You can also pass `docsUrl` (HTML pages are automatically converted to clean Markdown) or a custom `resolveDocs` hook so the AI has your vendor's changelog/API docs when semantic drift occurs:
+
+```typescript
+import { Rez } from "rezjs";
+import { z } from "zod";
+
+const ShipmentSchema = z.object({
+  container_id: z.string(),
+  weight_kg: z.number().positive(),
+});
+
+const rez = new Rez({
+  contract: ShipmentSchema,
+  docsUrl: "https://vendor.example.com/api-changelog",
+});
+
+// Ingest CSV, XML, YAML, logfmt, or raw text
+const result = await rez.ingest({
+  source: "vendor_csv_feed",
+  format: "csv", // "auto" | "json" | "csv" | "tsv" | "xml" | "yaml" | "kv" | "text"
+  payload: `cntr_no,gross_lbs\nMSKU100,2204.62`,
+  // Optional per-call override or custom search/RAG hook:
+  resolveDocs: async ({ source, validationError }) =>
+    `Vendor ${source} switched weight units to lbs (${validationError})`,
+});
 ```
 
 ---
