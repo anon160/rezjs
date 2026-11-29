@@ -1,227 +1,87 @@
 # Rez (`rezjs`)
 
-[![CI](https://github.com/anon160/rezjs/actions/workflows/ci.yml/badge.svg)](https://github.com/anon160/rezjs/actions/workflows/ci.yml)
 [![License: Apache 2.0](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](https://opensource.org/licenses/Apache-2.0)
 [![npm version](https://img.shields.io/npm/v/rezjs.svg)](https://www.npmjs.com/package/rezjs)
 [![Node.js](https://img.shields.io/badge/node-%3E%3D20.0.0-brightgreen.svg)](https://nodejs.org/)
 
-> **The automated immune system for third-party webhooks and API feeds.**  
-> When external partner schemas drift or break, Rez intercepts the failure, uses multi-provider AI to synthesize a TypeScript repair patch, proves it inside an isolated WebAssembly QuickJS sandbox (<1ms), and opens a Git Pull Request for human review.
+> **Multi-format data ingestion, WebAssembly sandboxing, and GitOps drift healing for TypeScript.**  
+> Rez parses incoming **JSON, CSV, TSV, XML, YAML, key-value/logfmt, and raw text** payloads, validates them against **Zod** contracts, executes approved `transform(raw)` patches inside a **QuickJS WebAssembly isolate**, and—when unseen drift occurs—synthesizes a repair patch with AI (optionally guided by vendor docs/changelogs) and opens a Git review branch / Pull Request.
 
-**Git is the single source of truth.** No bespoke dashboards, no separate database, no un-sandboxed `eval()` in production. Patches are saved as versioned TypeScript files in `patches/` and reviewed via standard GitHub Pull Requests.
+**Git is the source of truth.** Approved patches are stored as versioned JavaScript files in `patches/` (or registered in memory for edge/serverless runtimes) and reviewed via standard GitHub Pull Requests.
 
 ---
 
-## 🏛️ How It Works
+## Architecture
 
 ```mermaid
 flowchart TD
-    A["Incoming Vendor Payload (Webhook / API Feed)"] --> B{"Matches Zod Contract?"}
-    B -- "Yes (Clean)" --> C["Deliver Clean Data (200 OK)"]
-    B -- "No (Schema Drift)" --> D{"Active Patch in Catalog?"}
-    D -- "Approved Patch Exists" --> E["Execute Patch in QuickJS WASM (<1ms)"]
-    E --> F["Deliver Normalized Data"]
-    D -- "New Drift / Unseen" --> G["AI Synthesizes TypeScript Transform"]
-    G --> H["Verify in WebAssembly QuickJS Sandbox"]
-    H -- "Fails Sandbox" --> I["Quarantine to DLQ (HEALING_FAILED)"]
-    H -- "Passes Sandbox" --> J["Universal GitOps: Branch & Commit (GitHub REST API / Git)"]
-    J --> K["Open GitHub Pull Request for Review"]
-    K --> L["Quarantine Payload (PENDING_GIT_REVIEW)"]
+    A["Incoming Payload (JSON / CSV / TSV / XML / YAML / KV / Text)"] --> B["Parse & Detect Format (src/parsers.ts)"]
+    B --> C{"Approved Patch in Catalog?"}
+    C -- "Yes" --> D["Execute transform(raw) in QuickJS WASM"]
+    D -- "Validates against Zod" --> E["Return Normalized Data (SUCCESS)"]
+    C -- "No" --> F{"Matches Zod Contract?"}
+    F -- "Yes" --> E
+    F -- "No (Drift)" --> G["Deduplicate In-Flight / Check Open PRs"]
+    G --> H["Fetch Optional Vendor Docs (docsUrl / resolveDocs)"]
+    H --> I["AI Synthesizes ES2020 transform(raw) Patch"]
+    I --> J["Verify Patch in QuickJS WASM + Zod"]
+    J -- "Fails" --> K["Quarantine (HEALING_FAILED)"]
+    J -- "Passes" --> L["Commit Branch & Open PR (GitHub REST / Local Git)"]
+    L --> M["Quarantine (PENDING_GIT_REVIEW)"]
 ```
 
-1. **Fast-Path**: If a pre-approved patch exists in the catalog, it runs in **< 1ms** inside a WebAssembly QuickJS isolate.
-2. **Contract Enforcement**: Incoming JSON is validated against your user-defined Zod schema contracts.
-3. **AI Drift Interception**: When a vendor renames a field, changes date formats, or alters types, the multi-provider AI engine generates a `transform(raw)` mapping.
-4. **WASM Sandboxing**: The generated patch is executed in an in-process WebAssembly isolate (QuickJS). It has **zero** filesystem access, **zero** network access, strict 8MB memory quotas, and CPU deadline timers.
-5. **Universal GitOps Review**: The patch is committed to an isolated review branch (`rez-patch/...`) and an audited GitHub Pull Request is opened via standard HTTPS fetch (GitHub REST API) with fallback to local Git. Works identically in Cloudflare Workers and local Node.js.
-6. **Payload Quarantine**: The drifted payload is safely quarantined (`status: "PENDING_GIT_REVIEW"`) with PR metadata attached for your Dead Letter Queue (DLQ). Once an engineer clicks **Merge** on GitHub, CI/CD deploys the patch and it becomes active for all future payloads.
+1. **Multi-Format Parsing (`src/parsers.ts`)**: Normalizes `string` or object/array inputs across `json`, `csv`, `tsv` (`papaparse`), `xml` (`fast-xml-parser`), `yaml` (`yaml`), `kv` (logfmt/`.env`), and raw `text`, with `auto` format detection.
+2. **Contract Validation (`src/contracts.ts`)**: Validates parsed data against user-defined Zod schemas or dynamic field specification dictionaries (`{ field: "str" | "int" | "float" | "bool" | "list" | "dict" }`).
+3. **Fast-Path Patch Execution (`src/sandbox.ts`, `src/catalog.ts`)**: If an active patch exists for a `source`, it runs `transform(raw)` inside an in-process **QuickJS WebAssembly** (`quickjs-emscripten`) isolate with an 8 MB memory limit and configurable execution deadline (default `2000ms`), then validates the output against the target contract.
+4. **Drift Deduplication (`src/core.ts`)**: Coalesces concurrent healing attempts for the same `source::schema`, caches pending review branches, and checks GitHub for an already-open review PR before invoking an LLM.
+5. **Vendor Docs Context (`src/docs-fetcher.ts`)**: When drift occurs, optionally fetches one or more `docsUrl` endpoints (converting HTML to Markdown via `node-html-markdown`) or calls a custom `resolveDocs` hook, truncating to `12,000` characters by default and failing gracefully on network errors.
+6. **AI Synthesis & Verification (`src/ai-engine.ts`)**: Uses the Vercel `ai` SDK (`generateObject`) across supported providers to generate `function transform(raw) { ... }`, a Conventional Commit message, and a Markdown PR summary, then verifies the generated function in the QuickJS WASM sandbox before accepting it.
+7. **GitOps Review (`src/git-ops.ts`, `src/git-review.ts`)**: Commits the verified patch to a review branch (`rez-patch/...`) via the GitHub REST API (`@octokit/rest`) or local Git (`simple-git`) and opens a Pull Request when credentials are configured.
 
 ---
 
-## 🚀 Key Features
-
-* **🌐 Single Unified Architecture**: One codebase that runs identically in Node.js, Bun, Cloudflare Workers, Vercel Edge, and AWS Lambda with zero code duplication.
-* **🐙 Universal GitOps Review**: Creates review branches, commits patch files, and opens GitHub Pull Requests directly over HTTPS (GitHub REST API) with zero reliance on `child_process` or local git CLI, plus offline local Git fallback.
-* **🔒 WebAssembly QuickJS Sandboxing**: Executes AI-generated code securely in-process with mathematical runtime isolation (<1ms). No Docker daemon required.
-* **🧠 Multi-Provider AI Registry**: Connect to Google, OpenAI, Anthropic, OpenRouter, DeepSeek, Groq, or local Ollama instances through a single unified API.
-* **⚡ Hot-Patch Fast Path**: Pre-approved patches execute from memory in <0.1ms with zero filesystem or database roundtrips.
-* **📦 Multi-Format Ingestion**: Automatically parses and normalizes **JSON, CSV, TSV, XML, YAML, key-value/logfmt, and raw text** into strict Zod contracts.
-* **📚 Vendor Docs & Changelog Context**: Optionally pass `docsUrl` (HTML/Markdown/OpenAPI) or a custom `resolveDocs` hook to guide AI healing on semantic drift.
-* **⚙️ Type-Safe `defineConfig`**: Modern configuration discovery (`rez.config.ts`) with full TypeScript autocomplete.
-
----
-
-## 📦 Installation
+## Installation
 
 ```bash
 npm install rezjs zod
 ```
 
-Requirements: Node.js `>= 20.0.0` and a local Git repository (`git init`).
+Requirements:
+- Node.js `>= 20.0.0`
+- Either a local Git repository (`git init`) or remote GitHub credentials (`GITHUB_TOKEN` + `GITHUB_REPOSITORY`).
 
 ---
 
-## ⚡ Quick Start
+## Quick Start
 
-### 1. Create `rez.config.ts`
-
-Add a configuration file in your project root:
+### 1. Configure `rez.config.ts` (Optional)
 
 ```typescript
 import { defineConfig } from "rezjs";
 import { z } from "zod";
 
 export default defineConfig({
-  // 1. Model & Provider Configuration
   model: {
     provider: "google", // "google" | "openai" | "anthropic" | "openrouter" | "deepseek" | "groq" | "ollama"
   },
-
-  // 2. Mandatory Git Ledger Configuration
   git: {
     baseBranch: "main",
     patchDir: "patches",
-    autoPush: false,               // Set true (or set GITHUB_TOKEN) to push branches automatically
-    createPullRequest: true,        // Opens PR via Octokit when GITHUB_TOKEN is present
+    autoPush: false,
+    createPullRequest: true,
   },
-
-  // 3. User-Defined Schema Contracts
   contracts: {
     LogisticsShipment: z.object({
       container_id: z.string(),
       carrier_name: z.string(),
       status: z.enum(["IN_TRANSIT", "DELIVERED", "DELAYED", "EXCEPTION"]),
-      origin_port: z.string(),
-      destination_port: z.string(),
       weight_kg: z.number().positive(),
-      eta_date: z.string(),
-    }),
-
-    FinancialTransaction: z.object({
-      transaction_id: z.string(),
-      amount: z.number().positive(),
-      currency: z.string(),
     }),
   },
 });
 ```
 
-### 2. Ingest Payloads in Webhooks or API Handlers
-
-```typescript
-import { rez } from "rezjs";
-
-// Inside any webhook route (Express, Fastify, Next.js, Lambda, etc.)
-app.post("/webhooks/carrier-feed", async (req, res) => {
-  const result = await rez.ingest({
-    source: "vendor_maersk",
-    schema: "LogisticsShipment", // Resolves contract from rez.config.ts
-    payload: req.body,
-  });
-
-  // If schema drift was intercepted:
-  if (result.isQuarantined()) {
-    console.warn(`[DRIFT] Quarantined! Created Git branch: ${result.reviewBranch}`);
-    if (result.prUrl) console.warn(`[PR] GitHub Pull Request: ${result.prUrl}`);
-
-    // Route broken payload to SQS / Kafka Dead Letter Queue (DLQ) with PR link
-    await dlq.push(req.body, {
-      reviewBranch: result.reviewBranch,
-      prUrl: result.prUrl,
-      patchFile: result.patchFile,
-    });
-
-    return res.status(202).json({
-      status: "quarantined",
-      reviewBranch: result.reviewBranch,
-      prUrl: result.prUrl,
-    });
-  }
-
-  // Guaranteed valid, normalized data matching your contract:
-  await db.shipments.insert(result.data);
-  return res.status(200).json({ status: "success", data: result.data });
-});
-```
-
-### 3. Serverless Edge & Cloudflare Workers
-
-Because `rezjs` is built on universal Web Standards and REST-based GitOps, the exact same code runs in Cloudflare Workers, Vercel Edge, and AWS Lambda with zero modifications:
-
-```typescript
-// worker.ts (Cloudflare Workers / Hono)
-import { Rez } from "rezjs";
-import { z } from "zod";
-
-const ShipmentContract = z.object({
-  container_id: z.string(),
-  weight_kg: z.number(),
-  status: z.string(),
-});
-
-export default {
-  async fetch(request: Request, env: any): Promise<Response> {
-    const rez = new Rez({
-      contract: ShipmentContract,
-      gitToken: env.GITHUB_TOKEN,
-      gitRepository: env.GITHUB_REPOSITORY, // "owner/repo"
-    });
-
-    const payload = await request.json();
-    const result = await rez.ingest({ source: "vendor_feed", payload });
-
-    if (result.isQuarantined()) {
-      // Schema drift intercepted & PR automatically opened on GitHub!
-      return Response.json({
-        status: "quarantined",
-        prUrl: result.prUrl,
-        branch: result.reviewBranch,
-      }, { status: 202 });
-    }
-
-    return Response.json({ status: "success", data: result.data });
-  },
-};
-```
-
----
-
-## 💡 Programmatic Usage & Custom Instances
-
-You can also instantiate `Rez` programmatically with custom Zod contracts:
-
-```typescript
-import { Rez } from "rezjs";
-import { z } from "zod";
-
-const OrderSchema = z.object({
-  order_id: z.string(),
-  total_usd: z.number().positive(),
-  status: z.enum(["PENDING", "COMPLETED"]),
-});
-
-const instance = new Rez({
-  contract: OrderSchema,
-  model: { provider: "deepseek" }, // Override provider per instance
-});
-
-const result = await instance.ingest({
-  source: "shopify_webhook",
-  payload: rawPayload,
-});
-
-if (result.isSuccess()) {
-  console.log("Processed order:", result.data.order_id);
-}
-```
-
----
-
-## 📦 Multi-Format Ingestion & Vendor Docs
-
-Rez isn't limited to JSON—`ingest()` accepts raw **CSV, TSV, XML, YAML, key-value/logfmt, JSON, and plain text** strings (auto-detected by default, or set explicitly via `format`).
-
-You can also pass `docsUrl` (HTML pages are automatically converted to clean Markdown) or a custom `resolveDocs` hook so the AI has your vendor's changelog/API docs when semantic drift occurs:
+### 2. Ingest JSON, CSV, XML, YAML, Logfmt, or Raw Text
 
 ```typescript
 import { Rez } from "rezjs";
@@ -237,76 +97,128 @@ const rez = new Rez({
   docsUrl: "https://vendor.example.com/api-changelog",
 });
 
-// Ingest CSV, XML, YAML, logfmt, or raw text
 const result = await rez.ingest({
   source: "vendor_csv_feed",
   format: "csv", // "auto" | "json" | "csv" | "tsv" | "xml" | "yaml" | "kv" | "text"
   payload: `cntr_no,gross_lbs\nMSKU100,2204.62`,
-  // Optional per-call override or custom search/RAG hook:
+  // Optional custom hook (e.g. search API or internal wiki lookup):
   resolveDocs: async ({ source, validationError }) =>
-    `Vendor ${source} switched weight units to lbs (${validationError})`,
+    `Docs for ${source}: ${validationError}`,
 });
+
+if (result.isSuccess()) {
+  console.log("Normalized:", result.data);
+} else if (result.isQuarantined()) {
+  console.warn("Quarantined:", result.status, result.reviewBranch, result.prUrl);
+}
+```
+
+### 3. Pure Web-Standards Edge Entrypoint (`rezjs/edge`)
+
+`rezjs/edge` exports the core engine without `node:fs`, `node:path`, or `node:child_process`, using `MemoryPatchCatalog` and GitHub REST GitOps:
+
+```typescript
+import { Rez } from "rezjs/edge";
+import { z } from "zod";
+
+const ShipmentContract = z.object({
+  container_id: z.string(),
+  weight_kg: z.number(),
+});
+
+const rez = new Rez({
+  contract: ShipmentContract,
+  gitToken: env.GITHUB_TOKEN,
+  gitRepository: env.GITHUB_REPOSITORY, // "owner/repo"
+  model: {
+    provider: "google",
+    apiKey: env.GEMINI_API_KEY,
+  },
+});
+
+// Pre-register an approved patch in memory if needed
+rez.registerPatch("vendor_feed", `
+  function transform(raw) {
+    return { container_id: String(raw.cntr), weight_kg: Number(raw.kg) };
+  }
+`);
 ```
 
 ---
 
-## 🔒 Security: WebAssembly Sandbox
+## Supported Input Formats
 
-Most "self-healing" AI libraries run unvetted code using `eval()` or child processes. In production, this introduces catastrophic Remote Code Execution (RCE) vulnerabilities.
-
-Rez compiles the **QuickJS** JavaScript engine into **WebAssembly** (`quickjs-emscripten`):
-
-| Property | WebAssembly QuickJS Isolate | Node.js `eval()` / `vm` | Docker Containers |
+| Format | `format` value | Underlying Parser | Notes |
 | :--- | :--- | :--- | :--- |
-| **Filesystem Access** | ❌ Blocked (0 access) | ⚠️ Unsafe (escapable) | ⚠️ Shared host mounts |
-| **Network Access** | ❌ Blocked (0 access) | ⚠️ Full access | ⚠️ Needs bridge network |
-| **Process Globals (`process.env`)** | ❌ None | ⚠️ Full access | ⚠️ Leaks container env |
-| **Execution Overhead** | **~0.2 ms** | < 0.1 ms | > 1,500 ms (cold start) |
-| **Production-Safe** | ✅ Yes | ❌ Security hazard | ⚠️ Heavy infrastructure |
+| **JSON** | `"json"` | `JSON.parse` | Objects, arrays, or JSON strings |
+| **CSV / TSV** | `"csv"` / `"tsv"` | `papaparse` | Header-keyed array of row objects |
+| **XML** | `"xml"` | `fast-xml-parser` | Attributes under `@attributes`, text under `#text`, repeated tags as arrays |
+| **YAML** | `"yaml"` | `yaml` | Full YAML document parsing |
+| **Key-Value** | `"kv"` | Built-in logfmt parser | `key=value` / `key="quoted value"` with scalar coercion |
+| **Raw Text** | `"text"` | Passthrough | Passes raw string directly to `transform(raw)` |
+| **Auto-Detect** | `"auto"` (default) | Heuristic detector | Infers format from string payloads; falls back to `"text"` |
 
 ---
 
-## 🌐 Supported Providers
+## WebAssembly Sandbox (`src/sandbox.ts`)
 
-Rez connects to first-party providers and OpenAI-compatible gateways through a single unified registry:
-
-* **Google** (`google`)
-* **OpenAI** (`openai`)
-* **Anthropic** (`anthropic`)
-* **OpenRouter** (`openrouter`)
-* **DeepSeek** (`deepseek`)
-* **Groq** (`groq`)
-* **Ollama** (`ollama`) / Custom OpenAI-compatible endpoints
-
-Configure credentials via standard environment variables:
-```bash
-GEMINI_API_KEY="your-key"
-# or OPENAI_API_KEY, ANTHROPIC_API_KEY, OPENROUTER_API_KEY, DEEPSEEK_API_KEY, GROQ_API_KEY, OLLAMA_BASE_URL
-GITHUB_TOKEN="ghp_xxx"               # Optional: For automated remote push & PR creation
-GITHUB_REPOSITORY="owner/repo"       # Optional: GitHub repo slug
-```
+Patches execute inside a `quickjs-emscripten` context rather than `eval()` or Node `vm`:
+- **No Node/OS globals**: `require()`, `import`, `process`, filesystem, and network APIs are unavailable inside the isolate.
+- **Memory limit**: `8 MB` (`1024 * 1024 * 8` bytes).
+- **Execution timeout**: Interrupt handler terminates infinite loops after the configured deadline (default `2000ms`).
+- **Contract check**: Serialized return values are validated against the target Zod schema or field specs before leaving `executePatch()`.
 
 ---
 
-## 🧪 Testing
+## Supported AI Providers (`src/ai-engine.ts`)
 
-Run unit tests via Vitest:
-```bash
-npm test
-```
+Resolved via environment variables or explicit `model` config (`provider`, `name`, `apiKey`, `baseURL`):
 
-Run the end-to-end integration suite:
-```bash
-npm run e2e
-```
+- **Google** (`google` — `GEMINI_API_KEY` / `GOOGLE_GENERATIVE_AI_API_KEY` / `GOOGLE_API_KEY`)
+- **OpenAI** (`openai` — `OPENAI_API_KEY`)
+- **Anthropic** (`anthropic` — `ANTHROPIC_API_KEY`)
+- **OpenRouter** (`openrouter` — `OPENROUTER_API_KEY`)
+- **DeepSeek** (`deepseek` — `DEEPSEEK_API_KEY`)
+- **Groq** (`groq` — `GROQ_API_KEY`)
+- **Ollama** (`ollama` — `OLLAMA_BASE_URL`, defaults to `http://localhost:11434/v1`)
 
-Compile TypeScript definitions:
+Optional GitOps environment variables:
+- `GITHUB_TOKEN`
+- `GITHUB_REPOSITORY` (`"owner/repo"`)
+
+---
+
+## Patch Catalogs & Rollback
+
+- **`FilePatchCatalog`** (Node default): Stores versioned patch files in `patches/` and supports `listPatchVersions()` and `rollbackPatch()`.
+- **`MemoryPatchCatalog`** (Edge default): Stores versioned patches in memory with `registerPatch()`, `listPatchVersions()`, and `rollbackPatch()`.
+
+---
+
+## Development & Testing
+
+Build TypeScript definitions and compiled output:
 ```bash
 npm run build
 ```
 
+Run the unit test suite (Vitest):
+```bash
+npm test
+```
+
+Test coverage across the 8 Vitest suites (`tests/*.test.ts`):
+- `parsers.test.ts`: CSV/TSV, XML, YAML, KV, format auto-detection, and multi-format `Rez.ingest()` fast-path transforms
+- `docs-fetcher.test.ts`: HTML-to-Markdown conversion, Markdown passthrough, `resolveDocs`, error fallback, and truncation (mocked `fetch`)
+- `sandbox.test.ts`: QuickJS execution, error isolation, deadline interruption, and Zod validation
+- `contracts.test.ts`: Dynamic schema creation, validation errors, inference, and Zod field extraction
+- `catalog.test.ts`: In-memory and file-backed patch versioning and rollback
+- `git-review.test.ts`: Local `simple-git` branching/commits and GitHub REST API branch/PR operations
+- `ai-engine.test.ts`: Provider/model resolution, `PatchResultSchema`, missing-key handling, and explicit edge `apiKey` config
+- `sdk.test.ts`: End-to-end `Rez` SDK lifecycle, `defineConfig`, fast-path catalog execution, drift quarantine, rollback, and `rezjs/edge` imports
+
 ---
 
-## 📄 License
+## License
 
 [Apache 2.0](LICENSE) © Rez Contributors.
